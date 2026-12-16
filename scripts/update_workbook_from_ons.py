@@ -7,6 +7,7 @@ import shutil
 import sys
 import urllib.request
 from datetime import datetime
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
@@ -17,10 +18,35 @@ from openpyxl.utils import get_column_letter
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_WORKBOOK = ROOT / "Weights And Prices.xlsx"
 DEFAULT_DOWNLOAD_DIR = ROOT / "raw_ons"
-ONS_URL = (
-    "https://www.ons.gov.uk/file?uri=/economy/inflationandpriceindices/"
-    "datasets/consumerpriceinflation/current/consumerpriceinflationdetailedreferencetables.xlsx"
-)
+ONS_HOST = "https://www.ons.gov.uk"
+DATASET = "/economy/inflationandpriceindices/datasets/consumerpriceinflation/current"
+ONS_URL = f"{ONS_HOST}/file?uri={DATASET}/consumerpriceinflationdetailedreferencetable.xlsx"
+
+
+class WorkbookLinks(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.urls = set()
+
+    def handle_starttag(self, tag, attrs):
+        href = (dict(attrs).get("href") or "").removeprefix(ONS_HOST)
+        if tag == "a" and re.fullmatch(rf"/file\?uri={DATASET}/[\w.-]+\.xlsx", href, re.I):
+            self.urls.add(ONS_HOST + href)
+
+
+def current_ons_url() -> str:
+    # ONS sometimes renames the workbook while the old URL keeps serving stale data.
+    request = urllib.request.Request(ONS_HOST + DATASET, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            links = WorkbookLinks()
+            links.feed(response.read().decode("utf-8", errors="replace"))
+        if len(links.urls) == 1:
+            return links.urls.pop()
+    except OSError as exc:
+        print(f"Could not read ONS dataset page: {exc}", flush=True)
+    print("Using fallback ONS workbook URL.", flush=True)
+    return ONS_URL
 
 SERIES_CONFIG = {
     "CPIH": {
@@ -359,7 +385,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Update Weights And Prices.xlsx from the latest ONS detailed reference tables.")
     parser.add_argument("--ons", type=Path, help="Path to a downloaded ONS detailed reference tables workbook.")
     parser.add_argument("--download", action="store_true", help="Download the current ONS workbook before updating.")
-    parser.add_argument("--ons-url", default=ONS_URL, help="ONS detailed reference tables URL.")
+    parser.add_argument("--ons-url", help="Override the current ONS detailed reference tables URL.")
     parser.add_argument("--workbook", type=Path, default=DEFAULT_WORKBOOK, help="Curated Weights And Prices workbook to update.")
     parser.add_argument("--output", type=Path, help="Optional output workbook. Defaults to updating --workbook in place.")
     parser.add_argument("--no-backup", action="store_true", help="Do not create a timestamped backup when updating in place.")
@@ -376,7 +402,9 @@ def main() -> int:
         parser.error("--allow-live-month requires --expected-month")
 
     if args.download:
-        ons_path = download_ons_file(args.ons_url, DEFAULT_DOWNLOAD_DIR)
+        url = args.ons_url or current_ons_url()
+        print(f"ONS workbook URL: {url}", flush=True)
+        ons_path = download_ons_file(url, DEFAULT_DOWNLOAD_DIR)
     elif args.ons:
         ons_path = args.ons
     else:
@@ -388,7 +416,8 @@ def main() -> int:
         raise FileNotFoundError(args.workbook)
 
     print(f"Opening ONS workbook: {ons_path}", flush=True)
-    raw_wb = load_workbook(ons_path, read_only=True, data_only=True)
+    # Random cell lookups in streaming mode repeatedly reparse the same sheet.
+    raw_wb = load_workbook(ons_path, data_only=True)
     source_months = source_latest_months(raw_wb)
     print(
         "ONS latest months: "
