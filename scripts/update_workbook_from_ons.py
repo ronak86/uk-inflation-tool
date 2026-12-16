@@ -369,7 +369,11 @@ def main() -> int:
         type=parse_iso_month,
         help="Require the ONS workbook to contain this YYYY-MM month; exit 75 while it is not yet published.",
     )
+    parser.add_argument("--allow-live-month", type=parse_iso_month,
+                        help="For forced refreshes, also accept this already published month.")
     args = parser.parse_args()
+    if args.allow_live_month and not args.expected_month:
+        parser.error("--allow-live-month requires --expected-month")
 
     if args.download:
         ons_path = download_ons_file(args.ons_url, DEFAULT_DOWNLOAD_DIR)
@@ -393,6 +397,13 @@ def main() -> int:
     )
     if args.expected_month:
         expected = args.expected_month.strftime("%Y-%m")
+        if args.allow_live_month:
+            live = args.allow_live_month.strftime("%Y-%m")
+            if live > expected:
+                raise ValueError(f"Live month {live} is ahead of {expected}; refusing rollback")
+            # Never mix months if ONS is partway through publishing.
+            if set(source_months.values()) == {live}:
+                expected = live
         mismatches = {name: month for name, month in source_months.items() if month != expected}
         if mismatches:
             found = ", ".join(f"{name}={month}" for name, month in mismatches.items())

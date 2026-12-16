@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       force:
-        description: Run even if the expected month is already live
+        description: Reprocess the latest published ONS month, even before a new release
         required: false
         type: boolean
         default: false
@@ -39,8 +39,8 @@ jobs:
           FORCE_UPDATE: ${{ inputs.force }}
           TRIGGER_SOURCE: ${{ inputs.trigger_source }}
         run: |
-          today="$(TZ=Europe/London date +%Y-%m-%d)"
-          expected_month="$(TZ=Europe/London date -d "${today} -1 month" +%Y-%m)"
+          read -r today hour <<< "$(TZ=Europe/London date '+%F %H')"
+          expected_month="$(TZ=Europe/London date -d "${today%-*}-01 -1 month" +%Y-%m)"
           latest_month="$(python -c 'import json; print(json.load(open("web/data/inflation.json"))["series"]["CPI"]["months"][-1])')"
           is_release=false
           if grep --fixed-strings --line-regexp --quiet "$today" automation/inflation-release-dates.txt; then
@@ -55,6 +55,9 @@ jobs:
           if [ "${{ github.event_name }}" != "workflow_dispatch" ] && [ "$is_release" != "true" ]; then
             echo "run_update=false" >> "$GITHUB_OUTPUT"
             echo "Today is not listed as a release date."
+          elif [[ "${FORCE_UPDATE:-false}" != true && "$hour" < 07 ]]; then
+            echo "run_update=false" >> "$GITHUB_OUTPUT"
+            echo "Before 07:00 London time; skipping without waiting for ONS."
           elif [ "${FORCE_UPDATE:-false}" != "true" ] && [[ "$latest_month" > "$expected_month" || "$latest_month" == "$expected_month" ]]; then
             echo "run_update=false" >> "$GITHUB_OUTPUT"
             echo "The expected month $expected_month is already live; skipping duplicate run."
@@ -94,15 +97,22 @@ jobs:
         if: steps.date-check.outputs.run_update == 'true'
         env:
           EXPECTED_MONTH: ${{ steps.date-check.outputs.expected_month }}
+          LIVE_MONTH: ${{ steps.date-check.outputs.latest_month }}
+          FORCE_UPDATE: ${{ inputs.force }}
         shell: bash
         run: |
           max_attempts=16
+          extra_args=()
+          if [[ "$FORCE_UPDATE" == true ]]; then
+            extra_args+=(--allow-live-month "$LIVE_MONTH")
+          fi
           for attempt in $(seq 1 "$max_attempts"); do
             echo "ONS publication check ${attempt}/${max_attempts} for ${EXPECTED_MONTH}"
             set +e
             python -u scripts/update_workbook_from_ons.py \
               --download \
               --expected-month "$EXPECTED_MONTH" \
+              "${extra_args[@]}" \
               --no-backup
             status=$?
             set -e
@@ -151,6 +161,7 @@ jobs:
       - name: Send success email
         if: steps.date-check.outputs.run_update == 'true' && success()
         env:
+          UPDATE_SOURCE: ${{ steps.date-check.outputs.trigger_source }}
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
           SMTP_PORT: ${{ secrets.SMTP_PORT }}
           SMTP_USER: ${{ secrets.SMTP_USER }}
@@ -158,9 +169,10 @@ jobs:
           NOTIFY_EMAIL_FROM: ${{ secrets.NOTIFY_EMAIL_FROM }}
           NOTIFY_EMAIL_TO: ${{ secrets.NOTIFY_EMAIL_TO }}
         run: |
+          actual_month="$(python -c 'import json; print(json.load(open("web/data/inflation.json"))["series"]["CPI"]["months"][-1])')"
           python scripts/send_notification_email.py \
-            --subject "UK Inflation app data updated" \
-            --body "The UK Inflation app update triggered by ${{ steps.date-check.outputs.trigger_source }} has finished successfully for ${{ steps.date-check.outputs.expected_month }}. Data changes committed: ${{ steps.commit-push.outputs.changed }}."
+            --subject "UK Inflation app data processed: $actual_month" \
+            --body "The UK Inflation app update triggered by $UPDATE_SOURCE finished successfully for $actual_month. Data changes committed: ${{ steps.commit-push.outputs.changed }}."
 
       - name: Send failure email
         if: steps.date-check.outputs.run_update == 'true' && failure()
